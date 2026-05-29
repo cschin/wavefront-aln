@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+### Features
+
+- **`greedy_extend_align()` — best-match partial alignment.** New method on `WaveFronts` that returns the alignment ending at the BEST-MATCH ENDPOINT instead of requiring the full alignment to close out at `(t_len, q_len)`. Use case: chain-flank end-extension where the caller wants the alignment to extend as far as possible into a divergent / SV-boundary flank without discarding everything because the end-to-end alignment didn't reach `(t_len, q_len)` under the score budget.
+
+  Behavior:
+  - On `ReachEnd`: equivalent to `backtrace()` — the full alignment is the best partial.
+  - On `ReachMaxScore` / `Fail` (or any intermediate state): scans the match-layer wavefront and picks the anchor maximizing `min(x, y) - score` (score-discounted progress). The full-score subtraction means each unit of score must pay for itself in progress: a one-mismatch detour is picked only if the post-mismatch advance extends `min(x, y)` by more than `mismatch_penalty`. In a pure-divergent tail (each mismatch advances `min(x,y)` by 1 at cost `mismatch_penalty`), the criterion strictly decreases per step into the tail — so the lowest-score clean endpoint wins.
+
+  Returns `Some((t_aln, q_aln, score, t_consumed, q_consumed))` or `None` if no anchor advanced past the origin. `score` is the gap-affine score of the returned partial. `t_consumed` / `q_consumed` are the non-gap byte counts of the target / query alignment (i.e., bytes actually consumed from the input).
+
+- **`backtrace_from(seed)` — backtrace from arbitrary anchor.** Internal helper factored out of `backtrace()`. The existing `backtrace()` now seeds with the end anchor `(q_len - t_len, q_len, Match)` and delegates; `greedy_extend_align()` seeds with the best-match endpoint and delegates.
+
+### Tests
+
+- `greedy_extend_matches_backtrace_on_reach_end` — on a successful end-to-end alignment, `greedy_extend_align` returns the same alignment as `backtrace`.
+- `greedy_extend_recovers_clean_prefix_at_divergent_boundary` — 64 bp clean prefix + 16 bp divergent tail under `max_score = 16`: greedy picks exactly the clean prefix at score 0 (NOT the score-saturated 4-mismatch anchor).
+- `greedy_extend_includes_interior_mismatch_when_advance_pays_off` — 32 bp + 1X + 32 bp + 16 bp divergent tail: greedy picks 65 bp at score = `mismatch_penalty` (interior mismatch included because the 32 subsequent matches pull progress far past the mismatch cost).
+- `greedy_extend_picks_balanced_progress` — asymmetric divergent tail: greedy picks the clean 32-bp prefix on the shared k=0 diagonal.
+- `greedy_extend_on_empty_returns_none` — no wavefront progress → no partial.
+
 ## 0.2.1
 
 ### Performance

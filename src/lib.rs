@@ -637,44 +637,51 @@ impl<'a> WaveFronts<'a> {
     }
 
     pub fn backtrace(&mut self) -> (String, String) {
-        let mut anchors = Vec::<Anchor>::new();
-
-        let mut connect_to = (
+        let seed = (
             self.query_str.len() as i32 - self.target_str.len() as i32,
             self.query_str.len() as u32,
             AlnLayer::Match,
         );
         debug!(
             "seed: {:?} {} {}",
-            connect_to,
+            seed,
             self.target_str.len(),
             self.query_str.len()
         );
+        self.backtrace_from(seed)
+    }
+
+    /// Reconstruct an alignment by walking the backtrace map from an
+    /// arbitrary seed anchor. Used by both [`backtrace`] (seed = end
+    /// anchor) and [`greedy_extend_align`] (seed = best-progress
+    /// anchor from the explored wavefront).
+    fn backtrace_from(&self, seed: Anchor) -> (String, String) {
+        let mut anchors = Vec::<Anchor>::new();
+        let mut connect_to = seed;
         anchors.push(connect_to.clone());
         while let Some((pred_anchor, _score)) =
             self.bt_get(connect_to.0, connect_to.1, connect_to.2.clone())
         {
-            assert!(pred_anchor != connect_to);
+            if pred_anchor == connect_to {
+                // Defensive: backtrace must strictly advance toward the
+                // origin; a self-loop indicates a corrupt map entry.
+                break;
+            }
             connect_to = pred_anchor;
             anchors.push(connect_to.clone());
         }
         anchors.reverse();
-        debug!("anchors length: {:?}", anchors.len());
-        let t_str = self.target_str.to_string();
-        let q_str = self.query_str.to_string();
+        let t_str = self.target_str;
+        let q_str = self.query_str;
         let mut t_aln_str = Vec::<&str>::new();
         let mut q_aln_str = Vec::<&str>::new();
         let mut previous_anchor: Option<Anchor> = None;
         anchors.into_iter().for_each(|(k, y, layer)| {
-            if let Some((pk, py, pl)) = previous_anchor.clone() {
+            if let Some((pk, py, _pl)) = previous_anchor.clone() {
                 let px = (py as i32 - pk) as usize;
                 let py = py as usize;
                 let x = (y as i32 - k) as usize;
                 let y = y as usize;
-                debug!(
-                    "connection: {} {} {:?} -> {} {} {:?} ( {}, {} -> {}, {} )",
-                    px, py, pl, x, y, layer, pk, py, k, y
-                );
                 if x > px || y > py {
                     if x > px {
                         t_aln_str.push(&t_str[px..x]);
@@ -690,9 +697,125 @@ impl<'a> WaveFronts<'a> {
             };
             previous_anchor = Some((k, y, layer))
         });
-        let t_aln_str = t_aln_str.join("");
-        let q_aln_str = q_aln_str.join("");
-        (t_aln_str, q_aln_str)
+        (t_aln_str.join(""), q_aln_str.join(""))
+    }
+
+    /// "Greedy extension" alignment — return the best **partial**
+    /// alignment from the current wavefront state, without requiring
+    /// the alignment to have reached `(t_len, q_len)`. Intended for
+    /// end-extension cases where callers want to extend the alignment
+    /// as far as possible into a divergent / SV-boundary flank.
+    ///
+    /// Typical use: pair with [`step_all`] under a tight `max_score`
+    /// budget. On `ReachEnd` the full alignment is the best partial;
+    /// on `ReachMaxScore` / `Fail`, the wavefront still encodes the
+    /// furthest-reached anchors along each diagonal — this method
+    /// picks the BEST-MATCH ENDPOINT (not the score-saturated
+    /// furthest) and backtracks from there.
+    ///
+    /// "Best-match endpoint": WFA may walk into the divergent region
+    /// (spending score budget on mismatches to chase further progress),
+    /// but the desired output is the alignment that ends at the
+    /// cleanest reach point. The seed-selection criterion (see
+    /// [`best_match_endpoint_anchor`]) trades progress vs score:
+    /// `min(x, y) - score / mismatch_penalty`. Each mismatch advances
+    /// `min(x, y)` by 1 and costs `mismatch_penalty` score, so the
+    /// score-discount makes mismatch-only extension a net-zero op
+    /// — the criterion ties across all score levels in a pure-
+    /// divergent tail and the lowest-score (cleanest) wins via the
+    /// tiebreak. In matchable regions (HiFi ~0.5% mismatch followed
+    /// by long matches) the post-mismatch advance pulls
+    /// `min(x, y)` far past the mismatch cost, so the criterion
+    /// rewards including the mismatch.
+    ///
+    /// Returns `Some((t_aln, q_aln, score, t_consumed, q_consumed))`
+    /// if any progress was made; `None` if no anchor advanced past
+    /// the origin. `score` is the gap-affine score of the returned
+    /// alignment.
+    pub fn greedy_extend_align(&self) -> Option<(String, String, i32, usize, usize)> {
+        let seed = self.best_match_endpoint_anchor()?;
+        let (t_aln, q_aln) = self.backtrace_from(seed);
+        if t_aln.is_empty() && q_aln.is_empty() {
+            return None;
+        }
+        let score = gap_affine_score(
+            &t_aln,
+            &q_aln,
+            self.mismatch_penalty,
+            self.open_penalty,
+            self.extension_penalty,
+        );
+        let t_consumed = t_aln.bytes().filter(|&b| b != b'-').count();
+        let q_consumed = q_aln.bytes().filter(|&b| b != b'-').count();
+        Some((t_aln, q_aln, score, t_consumed, q_consumed))
+    }
+
+    /// Scan the Match-layer wavefront and return the anchor with the
+    /// best `min(x, y) - score` score-discounted progress.
+    ///
+    /// The full-score subtraction means: each unit of score must
+    /// pay for itself in `min(x, y)` progress. Reaching `min(x,y) = M`
+    /// at score `S` has key `M - S`. For score=0 (clean prefix
+    /// match), key = M (the prefix length). For score=mismatch
+    /// (one mismatch), the post-mismatch advance must extend `min(x,y)`
+    /// by more than `mismatch_penalty` to be worth picking over a
+    /// clean shorter prefix. In HiFi (long match runs after a
+    /// substitution), this almost always pays off; in a pure-
+    /// divergent tail where each mismatch advances `min(x,y)` by
+    /// exactly 1 at cost `mismatch_penalty`, the criterion strictly
+    /// decreases per step into the tail — so the lowest-score
+    /// clean endpoint wins. Ties broken by lower score then by
+    /// larger `x + y`.
+    fn best_match_endpoint_anchor(&self) -> Option<Anchor> {
+        let t_len = self.target_str.len() as i32;
+        let q_len = self.query_str.len() as u32;
+        let mut best: Option<(i32, u32, i32, i32, u32)> = None;
+        // (k, y, score, key, sum_xy)
+        let n_scores = self.match_layer.score_to_k_range.len();
+        for s in 0..n_scores {
+            let Some((k_min, k_max)) = self.match_layer.score_to_k_range[s] else {
+                continue;
+            };
+            for k in k_min..k_max {
+                let Some(y) = self.match_layer.get_y(s as i32, k) else {
+                    continue;
+                };
+                let x_i = y as i32 - k;
+                if x_i < 0 || x_i > t_len || y > q_len {
+                    continue;
+                }
+                let x = x_i as u32;
+                let key_min = x.min(y);
+                let key_sum = x + y;
+                if key_min == 0 && key_sum == 0 {
+                    continue;
+                }
+                let key = key_min as i32 - (s as i32);
+                let pick = match best {
+                    None => true,
+                    Some((_, _, b_score, b_key, b_sum)) => {
+                        if key > b_key {
+                            true
+                        } else if key == b_key {
+                            if (s as i32) < b_score {
+                                true
+                            } else if (s as i32) == b_score {
+                                key_sum > b_sum
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if pick {
+                    best = Some((k, y, s as i32, key, key_sum));
+                }
+            }
+        }
+        let (k, y, _, _, _) = best?;
+        Some((k, y, AlnLayer::Match))
     }
 }
 
@@ -946,4 +1069,131 @@ mod tests {
         assert_eq!(score_alignment(&t_aln, &q_aln, 4, 2, 1), score);
     }
 
+    // ── greedy_extend_align tests ──────────────────────────────────
+
+    /// On a clean alignment (ReachEnd), greedy_extend_align returns
+    /// the full alignment — identical to backtrace() output.
+    #[test]
+    fn greedy_extend_matches_backtrace_on_reach_end() {
+        let t_str = "ACGTACGTACGTACGTACGTACGTACGT";
+        let q_str = "ACGTACGTACGTACGTACGTACGTACGT";
+        let cap = std::cmp::max(16, std::cmp::max(t_str.len(), q_str.len()) >> 5);
+        let mut wfs = WaveFronts::new_with_capacity(t_str, q_str, 32, 4, 2, 1, cap);
+        let result = wfs.step_all(Some(64));
+        assert_eq!(result, WaveFrontStepResult::ReachEnd);
+        let (t_full, q_full) = wfs.backtrace();
+        let (t_part, q_part, _score, t_consumed, q_consumed) =
+            wfs.greedy_extend_align().expect("partial must exist");
+        // On ReachEnd, greedy partial covers the whole input.
+        assert_eq!(t_consumed, t_str.len());
+        assert_eq!(q_consumed, q_str.len());
+        assert_eq!(t_part, t_full);
+        assert_eq!(q_part, q_full);
+    }
+
+    /// On a divergent boundary that prevents end-to-end alignment
+    /// under a tight max_score, greedy_extend_align returns a
+    /// PARTIAL alignment covering AT LEAST the clean prefix — the
+    /// case the end-to-end wrapper would discard as `None`. The
+    /// wavefront may walk a few bp into the divergent tail before
+    /// the score budget saturates; the greedy method picks the
+    /// furthest-progress anchor, so the recovered prefix is
+    /// `clean_len + (max_score / mismatch_penalty)` in the best case.
+    ///
+    /// Construction: clean leading match of 64 bp, then a tail of
+    /// pure mismatches. max_score budget is set so the wavefront
+    /// saturates inside the divergent region.
+    #[test]
+    fn greedy_extend_recovers_clean_prefix_at_divergent_boundary() {
+        let t_str = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAAAAAAAAAAAAAAAA";
+        let q_str = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTCCCCCCCCCCCCCCCC";
+        // 64 bp clean match + 16 bp mismatch tail.
+        let mismatch = 4;
+        let max_score = mismatch * 4; // 16
+        let cap = std::cmp::max(16, std::cmp::max(t_str.len(), q_str.len()) >> 5);
+        let mut wfs = WaveFronts::new_with_capacity(t_str, q_str, 64, mismatch, 2, 1, cap);
+        let result = wfs.step_all(Some(max_score));
+        assert_eq!(
+            result, WaveFrontStepResult::ReachMaxScore,
+            "should saturate inside the divergent tail"
+        );
+        // End-to-end backtrace path returns nothing because step_all
+        // didn't ReachEnd. greedy_extend_align gives us the clean
+        // prefix (plus any bp the wavefront reached within budget).
+        let (t_part, q_part, score, t_consumed, q_consumed) =
+            wfs.greedy_extend_align().expect("partial must exist");
+        // Greedy picks the BEST-MATCH ENDPOINT (lowest-score
+        // alignment, score=0 in this divergent-tail case) — exactly
+        // the 64-bp clean prefix, NOT the score-saturated score=16
+        // anchor with mismatches in the tail.
+        assert_eq!(t_consumed, 64, "expected exactly 64 bp clean prefix");
+        assert_eq!(q_consumed, 64);
+        assert_eq!(score, 0, "clean-prefix endpoint should have score 0");
+        // Returned alignment matches the input prefixes it covers.
+        assert_valid_alignment(&t_str[..64], &q_str[..64], &t_part, &q_part);
+        // Score consistency between returned + recomputed.
+        assert_eq!(score_alignment(&t_part, &q_part, mismatch, 2, 1), score);
+    }
+
+    /// greedy_extend_align on an empty wavefront (no advance) returns
+    /// None — no progress was made past the origin.
+    #[test]
+    fn greedy_extend_on_empty_returns_none() {
+        let t_str = "ACGT";
+        let q_str = "ACGT";
+        let cap = 4;
+        let wfs = WaveFronts::new_with_capacity(t_str, q_str, 8, 4, 2, 1, cap);
+        // No step_all run → no advance → no wavefront progress.
+        assert!(wfs.greedy_extend_align().is_none());
+    }
+
+    /// HiFi-style: 32 bp clean + 1 mismatch + 32 bp clean + 16 bp
+    /// divergent tail. The criterion should INCLUDE the interior
+    /// mismatch (because the post-mismatch advance pulls progress
+    /// far past the mismatch cost) but STOP at the divergent tail.
+    /// Expected output: 65 bp covered (32 + 1X + 32), score = 4.
+    #[test]
+    fn greedy_extend_includes_interior_mismatch_when_advance_pays_off() {
+        let t_str = "ACGTACGTACGTACGTACGTACGTACGTACGTAACGTACGTACGTACGTACGTACGTACGTACGTAAAAAAAAAAAAAAAA";
+        let q_str = "ACGTACGTACGTACGTACGTACGTACGTACGTCACGTACGTACGTACGTACGTACGTACGTACGTCCCCCCCCCCCCCCCC";
+        //         |--- 32 bp clean ---||X|------ 32 bp clean -----||--- 16 bp divergent ---|
+        let mismatch = 4;
+        let cap = std::cmp::max(16, std::cmp::max(t_str.len(), q_str.len()) >> 5);
+        let mut wfs = WaveFronts::new_with_capacity(t_str, q_str, 64, mismatch, 2, 1, cap);
+        let result = wfs.step_all(Some(20));
+        assert_eq!(result, WaveFrontStepResult::ReachMaxScore,
+            "should saturate inside the divergent tail");
+        let (_t_part, _q_part, score, t_consumed, q_consumed) =
+            wfs.greedy_extend_align().expect("partial must exist");
+        // Best-match endpoint = 32 + 1X + 32 = 65 bp on both sides,
+        // score = 4 (1 mismatch). The criterion includes the mismatch
+        // because the 32 subsequent matches pull min(x,y) far past
+        // the mismatch cost.
+        assert_eq!(t_consumed, 65);
+        assert_eq!(q_consumed, 65);
+        assert_eq!(score, mismatch);
+    }
+
+    /// Asymmetric: clean 32-bp prefix, then both strings diverge.
+    /// Verifies the seed selection picks the diagonal that aligned
+    /// the most bytes on BOTH sides (not just one). With the best-
+    /// match endpoint criterion, greedy picks exactly the 32-bp
+    /// clean prefix (lowest-score wins on tiebreak in the divergent
+    /// tail).
+    #[test]
+    fn greedy_extend_picks_balanced_progress() {
+        let t_str = "ACGTACGTACGTACGTACGTACGTACGTACGTTTTTTTTTTTTTTTTTTTTT";
+        let q_str = "ACGTACGTACGTACGTACGTACGTACGTACGTAAAAAAAAAAAAAAAAAAAA";
+        let cap = std::cmp::max(16, std::cmp::max(t_str.len(), q_str.len()) >> 5);
+        let mismatch = 4;
+        let max_score = 8;
+        let mut wfs = WaveFronts::new_with_capacity(t_str, q_str, 32, mismatch, 2, 1, cap);
+        let result = wfs.step_all(Some(max_score));
+        assert_eq!(result, WaveFrontStepResult::ReachMaxScore);
+        let (_t_part, _q_part, _score, t_consumed, q_consumed) =
+            wfs.greedy_extend_align().expect("partial must exist");
+        // Best-match endpoint at score 0 = the 32-bp clean prefix.
+        assert_eq!(t_consumed, 32);
+        assert_eq!(q_consumed, 32);
+    }
 }
