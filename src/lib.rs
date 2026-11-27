@@ -1,5 +1,6 @@
 use log::debug;
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 
 #[cfg(test)]
 mod differential_tests;
@@ -63,7 +64,7 @@ struct Scratch {
     arenas: Vec<Vec<u32>>,
     rows: Vec<Vec<(usize, i32, usize)>>,
     ranges: Vec<Vec<Option<(i32, i32)>>>,
-    maps: Vec<FxHashMap<Anchor, (Anchor, i32)>>,
+    maps: Vec<BtMap>,
 }
 
 thread_local! {
@@ -73,8 +74,53 @@ thread_local! {
 /// Do not keep scratch larger than this many elements per buffer (a pathological alignment).
 const SCRATCH_KEEP_MAX: usize = 1 << 22;
 /// A kept backtrace map is cleared on reuse, which costs its whole capacity (hashbrown clears
-/// every control byte): keep only small ones.
+/// every control byte): keep only small ones. A map that grew past this is replaced in the scratch
+/// by one of `SCRATCH_MAP_FRESH` entries, so the next alignment does not grow one from empty.
 const SCRATCH_MAP_KEEP_MAX: usize = 1 << 11;
+const SCRATCH_MAP_FRESH: usize = 1 << 10;
+
+/// One layer's backtrace: the anchor `(k, y)` it leads to ([`bt_key`]) -> its predecessor
+/// ([`bt_pack`]).
+type BtMap = FxHashMap<u64, u64>;
+
+const LAYER_INSERT: usize = 0;
+const LAYER_DELETE: usize = 1;
+const LAYER_MATCH: usize = 2;
+
+#[inline(always)]
+fn layer_index(layer: &AlnLayer) -> usize {
+    match layer {
+        AlnLayer::Insert => LAYER_INSERT,
+        AlnLayer::Delete => LAYER_DELETE,
+        AlnLayer::Match => LAYER_MATCH,
+    }
+}
+
+/// Key of the anchor `(k, y)` in its layer's backtrace map.
+#[inline(always)]
+fn bt_key(k: i32, y: u32) -> u64 {
+    ((k as u32 as u64) << 32) | y as u64
+}
+
+/// The predecessor `from` of an anchor on diagonal `to_k`, as its query position, its diagonal's
+/// offset from `to_k` (-1, 0 or +1: every edge of the wavefront moves at most one diagonal) and its
+/// layer.
+#[inline(always)]
+fn bt_pack(to_k: i32, from: &Anchor) -> u64 {
+    let dk = from.0 - to_k + 1;
+    debug_assert!((0..=2).contains(&dk));
+    ((from.1 as u64) << 8) | ((dk as u64) << 2) | layer_index(&from.2) as u64
+}
+
+#[inline(always)]
+fn bt_unpack(to_k: i32, v: u64) -> Anchor {
+    let layer = match v & 3 {
+        0 => AlnLayer::Insert,
+        1 => AlnLayer::Delete,
+        _ => AlnLayer::Match,
+    };
+    (to_k + ((v >> 2) & 3) as i32 - 1, (v >> 8) as u32, layer)
+}
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub enum AlnLayer {
     Insert,
@@ -101,12 +147,12 @@ pub struct WaveFronts<'a> {
     pub open_penalty: i32,
     pub extension_penalty: i32,
     pub score: i32,
-    /// Sparse backtrace store keyed by the destination anchor. Value holds the
-    /// predecessor anchor and the edge score at which it was reached. Only
-    /// cells actually visited by the (possibly pruned) wavefront are
-    /// materialised, so memory scales with explored cells — not with
-    /// `t_len × q_len` as a dense store would.
-    backtrace_map: FxHashMap<Anchor, (Anchor, i32)>,
+    /// Sparse backtrace store, one map per layer (indexed by `LAYER_*`), keyed by the destination
+    /// anchor; the value is its predecessor. Only cells actually visited by the (possibly pruned)
+    /// wavefront are materialised, so memory scales with explored cells — not with
+    /// `t_len × q_len` as a dense store would. The first predecessor stored for an anchor is kept:
+    /// edges are added in non-decreasing score order, so it is also the lowest-score one.
+    bt: [BtMap; 3],
     /// Reusable scratch buffer for `reduce()`; indexed by `k + k_offset`, with
     /// `SENTINEL` marking "no entry". Cleared in-place after each `reduce()`
     /// call so we don't allocate a fresh FxHashMap on every invocation.
@@ -219,7 +265,26 @@ impl WaveFront {
         }
     }
 
+    /// Set `y` at `(score, k)`. When the row exists and covers `k` (every call from `next` and
+    /// `advance`: `set_range` made the row first) this is one store; otherwise the row is made or
+    /// widened first.
+    #[inline]
     fn set_y(&mut self, score: i32, k: i32, y: u32) {
+        if score >= 0 {
+            if let Some(&(start, lo, len)) = self.rows.get(score as usize) {
+                let d = k as i64 - lo as i64;
+                if d >= 0 && (d as usize) < len {
+                    self.arena[start + d as usize] = y;
+                    return;
+                }
+            }
+        }
+        self.set_y_widen(score, k, y);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_y_widen(&mut self, score: i32, k: i32, y: u32) {
         self.k_idx(k).expect("k out of bounds in set_y");
         self.ensure_row(score, k, k + 1);
         let (start, lo, _) = self.rows[score as usize];
@@ -281,10 +346,17 @@ impl Drop for WaveFronts<'_> {
         std::mem::replace(&mut self.insertion_layer, empty()).recycle();
         std::mem::replace(&mut self.deletion_layer, empty()).recycle();
         std::mem::replace(&mut self.match_layer, empty()).recycle();
-        let map = std::mem::take(&mut self.backtrace_map);
-        if map.capacity() <= SCRATCH_MAP_KEEP_MAX {
-            SCRATCH.with(|sc| sc.borrow_mut().maps.push(map));
-        }
+        let maps = std::mem::take(&mut self.bt);
+        SCRATCH.with(|sc| {
+            let mut sc = sc.borrow_mut();
+            for map in maps {
+                if map.capacity() <= SCRATCH_MAP_KEEP_MAX {
+                    sc.maps.push(map);
+                } else {
+                    sc.maps.push(BtMap::with_capacity_and_hasher(SCRATCH_MAP_FRESH, Default::default()));
+                }
+            }
+        });
     }
 }
 
@@ -335,10 +407,16 @@ impl<'a> WaveFronts<'a> {
             open_penalty,
             extension_penalty,
             score: 0,
-            backtrace_map: SCRATCH.with(|sc| sc.borrow_mut().maps.pop()).map(|mut m| {
-                m.clear();
-                m
-            }).unwrap_or_default(),
+            bt: SCRATCH.with(|sc| {
+                let mut sc = sc.borrow_mut();
+                std::array::from_fn(|_| match sc.maps.pop() {
+                    Some(mut m) => {
+                        m.clear();
+                        m
+                    }
+                    None => BtMap::with_capacity_and_hasher(SCRATCH_MAP_FRESH, Default::default()),
+                })
+            }),
             // Filled on first use by `reduce` (most alignments never need it).
             kdist: Vec::new(),
         }
@@ -347,22 +425,16 @@ impl<'a> WaveFronts<'a> {
     // --- Sparse backtrace accessors -------------------------------------------
 
     #[inline]
-    fn bt_get(&self, k: i32, y: u32, layer: AlnLayer) -> Option<(Anchor, i32)> {
-        self.backtrace_map.get(&(k, y, layer)).cloned()
+    fn bt_get(&self, k: i32, y: u32, layer: AlnLayer) -> Option<Anchor> {
+        self.bt[layer_index(&layer)].get(&bt_key(k, y)).map(|&v| bt_unpack(k, v))
     }
 
+    /// First-write-wins insert used by `next()`: if the destination anchor already has a
+    /// predecessor we keep the first one, preserving the optimal-score ordering the algorithm
+    /// relies on.
     #[inline]
-    fn bt_contains(&self, k: i32, y: u32, layer: AlnLayer) -> bool {
-        self.backtrace_map.contains_key(&(k, y, layer))
-    }
-
-    /// First-write-wins insert used by `next()`. Matches `Entry::or_insert`:
-    /// if the destination anchor already has a predecessor we keep the first
-    /// one, preserving the optimal-score ordering the algorithm relies on.
-    fn bt_insert_if_absent(&mut self, to: &Anchor, from: &Anchor, score: i32) {
-        self.backtrace_map
-            .entry(to.clone())
-            .or_insert_with(|| (from.clone(), score));
+    fn bt_insert_if_absent(&mut self, to: &Anchor, from: &Anchor) {
+        self.bt[layer_index(&to.2)].entry(bt_key(to.0, to.1)).or_insert_with(|| bt_pack(to.0, from));
     }
 
 
@@ -438,7 +510,7 @@ impl<'a> WaveFronts<'a> {
                 let y = connection_to.1 as usize;
                 if x <= t_len && y <= q_len {
                     self.insertion_layer.set_y(score, k, connection_to.1);
-                    self.bt_insert_if_absent(&connection_to, &connection_from, score);
+                    self.bt_insert_if_absent(&connection_to, &connection_from);
                 }
             }
 
@@ -471,7 +543,7 @@ impl<'a> WaveFronts<'a> {
                 let y = connection_to.1 as usize;
                 if x <= t_len && y <= q_len {
                     self.deletion_layer.set_y(score, k, connection_to.1);
-                    self.bt_insert_if_absent(&connection_to, &connection_from, score);
+                    self.bt_insert_if_absent(&connection_to, &connection_from);
                 }
             }
 
@@ -523,12 +595,13 @@ impl<'a> WaveFronts<'a> {
             };
 
             if let Some((connection_to, connection_from)) = connection {
-                if !self.bt_contains(connection_to.0, connection_to.1, connection_to.2.clone()) {
+                // the anchor is set only if it has no predecessor yet (one lookup: the entry)
+                if let Entry::Vacant(slot) = self.bt[LAYER_MATCH].entry(bt_key(connection_to.0, connection_to.1)) {
                     let x = (connection_to.1 as i32 - connection_to.0) as usize;
                     let y = connection_to.1 as usize;
                     if x <= t_len && y <= q_len {
                         self.match_layer.set_y(score, k, connection_to.1);
-                        self.bt_insert_if_absent(&connection_to, &connection_from, score);
+                        slot.insert(bt_pack(connection_to.0, &connection_from));
                     }
                 }
             }
@@ -665,18 +738,14 @@ impl<'a> WaveFronts<'a> {
         let score = self.score;
 
         // Split-borrow: advance() needs &mut match_layer, the sink needs
-        // &mut backtrace_map (disjoint fields).
+        // &mut bt (disjoint fields).
         let match_layer = &mut self.match_layer;
-        let backtrace_map = &mut self.backtrace_map;
+        let match_bt = &mut self.bt[LAYER_MATCH];
 
-        match_layer.advance(t_bytes, q_bytes, score, |(to, from), edge_score| {
-            // Update-if-better: step_one's match extension should keep the
-            // edge with the lowest score (matches the pre-0.2.1 semantics
-            // that picked the earliest score at which a cell was reached).
-            let entry = backtrace_map.entry(to).or_insert((from.clone(), edge_score));
-            if edge_score < entry.1 {
-                *entry = (from, edge_score);
-            }
+        match_layer.advance(t_bytes, q_bytes, score, |(to, from), _edge_score| {
+            // Keep the edge with the lowest score: the first one stored, since edges are added
+            // in non-decreasing score order (the former update-if-lower never fired).
+            match_bt.entry(bt_key(to.0, to.1)).or_insert_with(|| bt_pack(to.0, &from));
         });
 
         let k_end = self.query_str.len() as i32 - self.target_str.len() as i32;
@@ -749,7 +818,7 @@ impl<'a> WaveFronts<'a> {
         let mut anchors = Vec::<Anchor>::new();
         let mut connect_to = seed;
         anchors.push(connect_to.clone());
-        while let Some((pred_anchor, _score)) =
+        while let Some(pred_anchor) =
             self.bt_get(connect_to.0, connect_to.1, connect_to.2.clone())
         {
             if pred_anchor == connect_to {
