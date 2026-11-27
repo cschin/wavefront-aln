@@ -202,5 +202,6 @@ and the flank windows go through `WaveFronts`), see `CHANGELOG.md`, 0.3.1:
   pre-sized replacement;
 - `ensure_row` / `set_y` (8% together): one store when the row covers the diagonal.
 
-Left: a dense backtrace (by score row instead of a hash map) for the alignments with many
-differences, which hold most entries; it must reproduce the first-stored-predecessor tie-break.
+0.3.2: no backtrace store at all. The backtrace finds each predecessor from the rows (the first
+edge offered for the anchor, the rule the maps kept), and the forward pass keeps only a bitset of
+the match anchors reached; hash-map work was 14.6% of the mapping CPU in 0.3.1.

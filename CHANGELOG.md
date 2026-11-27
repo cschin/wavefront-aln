@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.3.2
+
+Same alignments as 0.3.0 and 0.3.1, edit for edit.
+
+### Performance
+
+- **No backtrace store.** The per-layer hash maps of 0.3.1 are gone. The predecessor of an anchor
+  `(k, y, layer)` is found from the wavefront rows when the backtrace needs it: an insertion or
+  deletion anchor was first reached at the lowest score whose cell on `k` holds `y`, and its edge
+  is recomputed from the rows that cell was set from (`insert_edge`, `delete_edge`, `match_edge`,
+  the same functions `next()` uses); a match anchor was first reached either where `next()` set
+  the cell (its edge) or where the extension moved a cell to `y` (from the cell's value before
+  the extension). This is the first edge offered for the anchor, which is what the maps kept, so
+  every backtrace is unchanged.
+- The one thing the forward pass needed the maps for, "has this match anchor been reached
+  before" (`next()` sets a match cell only if not), is a bitset over `y` per diagonal
+  (`MatchSeen`), allocated when a diagonal first gets a bit and reused per thread.
+- The three edge functions are inlined into `next()` (`#[inline(always)]`): left as calls they
+  were 16% of the mapping CPU in PANGEA; inlined, 2.8% less time.
+- `rustc-hash` is now a dev-dependency (only `src/reference.rs` uses it).
+
+### Changed
+
+- `new` / `new_with_capacity` assert that the mismatch and extension penalties are positive and
+  the open penalty non-negative: the backtrace reads an edge from rows of lower scores, which a
+  zero mismatch or extension penalty would make the current score (the WFA does not handle zero
+  penalties in any case).
+
+### Tests
+
+- `row_backtrace_matches_reference_hard_cases`: 60,000 more pairs against the 0.3.0
+  implementation (3,000 in a debug build): low-complexity sequence where equal-score paths are
+  common, long indels (up to 300 bp), 1-3 kb pairs, flank-like tails, bands of 4-384 so that
+  `reduce()` prunes, penalties 4/5/1, 4/6/2, 2/3/1, 3/0/1, 1/1/1, score budgets 8-2048. Same
+  step result, score, backtrace strings and greedy extension on every pair.
+
+Measured in PANGEA's `reads map-align` (HiFi reads on their haplotig, 10% of HG004, Xeon 8375C,
+32 threads): mapping phase 31.9-32.0 -> 29.2 s, CPU 1,013 -> 927 s, peak memory 9.0 -> 7.5 GB, the
+same records; on an Apple M5 Pro (5%, 18 threads) 12.6-13.1 -> 10.8-11.5 s. Inlining the edge
+functions: 28.1-28.2 -> 27.4 s (x86-64-v3 builds), M5 11.3-11.6 -> 10.3-11.1 s.
+
 ## 0.3.1
 
 Faster, same alignments: `src/reference.rs` keeps the 0.3.0 implementation, test-only, and

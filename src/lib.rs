@@ -1,6 +1,4 @@
 use log::debug;
-use rustc_hash::FxHashMap;
-use std::collections::hash_map::Entry;
 
 #[cfg(test)]
 mod differential_tests;
@@ -64,7 +62,8 @@ struct Scratch {
     arenas: Vec<Vec<u32>>,
     rows: Vec<Vec<(usize, i32, usize)>>,
     ranges: Vec<Vec<Option<(i32, i32)>>>,
-    maps: Vec<BtMap>,
+    seen_off: Vec<Vec<u32>>,
+    seen_bits: Vec<Vec<u64>>,
 }
 
 thread_local! {
@@ -73,54 +72,75 @@ thread_local! {
 
 /// Do not keep scratch larger than this many elements per buffer (a pathological alignment).
 const SCRATCH_KEEP_MAX: usize = 1 << 22;
-/// A kept backtrace map is cleared on reuse, which costs its whole capacity (hashbrown clears
-/// every control byte): keep only small ones. A map that grew past this is replaced in the scratch
-/// by one of `SCRATCH_MAP_FRESH` entries, so the next alignment does not grow one from empty.
-const SCRATCH_MAP_KEEP_MAX: usize = 1 << 11;
-const SCRATCH_MAP_FRESH: usize = 1 << 10;
+/// `MatchSeen::off` entry of a diagonal with no bits yet.
+const NO_WORDS: u32 = u32::MAX;
 
-/// One layer's backtrace: the anchor `(k, y)` it leads to ([`bt_key`]) -> its predecessor
-/// ([`bt_pack`]).
-type BtMap = FxHashMap<u64, u64>;
+/// The match-layer anchors `(k, y)` that have been reached: one bitset over `y` per diagonal,
+/// allocated when the diagonal first gets one. `next()` sets a match cell only if its anchor has
+/// not been reached before (in `next()` or in the match extension); everything else the
+/// backtrace needs is in the wavefront rows (`WaveFronts::bt_get`).
+struct MatchSeen {
+    /// word offset in `bits` of each diagonal's bitset (`k + k_offset`), or `NO_WORDS`
+    off: Vec<u32>,
+    bits: Vec<u64>,
+    /// words per diagonal: `y` in `0..=q_len`
+    words: usize,
+    k_offset: i32,
+    q_len: usize,
+}
 
-const LAYER_INSERT: usize = 0;
-const LAYER_DELETE: usize = 1;
-const LAYER_MATCH: usize = 2;
+impl MatchSeen {
+    fn new(k_width: usize, k_offset: i32, q_len: usize) -> Self {
+        let (mut off, mut bits) = SCRATCH.with(|sc| {
+            let mut sc = sc.borrow_mut();
+            (sc.seen_off.pop().unwrap_or_default(), sc.seen_bits.pop().unwrap_or_default())
+        });
+        off.clear();
+        off.resize(k_width, NO_WORDS);
+        bits.clear();
+        MatchSeen { off, bits, words: q_len / 64 + 1, k_offset, q_len }
+    }
 
-#[inline(always)]
-fn layer_index(layer: &AlnLayer) -> usize {
-    match layer {
-        AlnLayer::Insert => LAYER_INSERT,
-        AlnLayer::Delete => LAYER_DELETE,
-        AlnLayer::Match => LAYER_MATCH,
+    #[inline]
+    fn contains(&self, k: i32, y: u32) -> bool {
+        let idx = k as i64 + self.k_offset as i64;
+        if idx < 0 || idx as usize >= self.off.len() || y as usize > self.q_len {
+            return false;
+        }
+        let o = self.off[idx as usize];
+        if o == NO_WORDS {
+            return false;
+        }
+        (self.bits[o as usize + (y as usize >> 6)] >> (y & 63)) & 1 == 1
+    }
+
+    /// Mark `(k, y)`; both must be in range (a cell that was set).
+    #[inline]
+    fn insert(&mut self, k: i32, y: u32) {
+        let idx = (k + self.k_offset) as usize;
+        let mut o = self.off[idx];
+        if o == NO_WORDS {
+            o = self.bits.len() as u32;
+            self.bits.resize(self.bits.len() + self.words, 0);
+            self.off[idx] = o;
+        }
+        self.bits[o as usize + (y as usize >> 6)] |= 1 << (y & 63);
+    }
+
+    fn recycle(self) {
+        let MatchSeen { off, bits, .. } = self;
+        SCRATCH.with(|sc| {
+            let mut sc = sc.borrow_mut();
+            if off.capacity() <= SCRATCH_KEEP_MAX {
+                sc.seen_off.push(off);
+            }
+            if bits.capacity() <= SCRATCH_KEEP_MAX {
+                sc.seen_bits.push(bits);
+            }
+        });
     }
 }
 
-/// Key of the anchor `(k, y)` in its layer's backtrace map.
-#[inline(always)]
-fn bt_key(k: i32, y: u32) -> u64 {
-    ((k as u32 as u64) << 32) | y as u64
-}
-
-/// The predecessor `from` of an anchor on diagonal `to_k`, as its query position, its diagonal's
-/// offset from `to_k` (-1, 0 or +1: every edge of the wavefront moves at most one diagonal) and its
-/// layer.
-#[inline(always)]
-fn bt_pack(to_k: i32, from: &Anchor) -> u64 {
-    let dk = from.0 - to_k + 1;
-    debug_assert!((0..=2).contains(&dk));
-    ((from.1 as u64) << 8) | ((dk as u64) << 2) | layer_index(&from.2) as u64
-}
-
-#[inline(always)]
-fn bt_unpack(to_k: i32, v: u64) -> Anchor {
-    let layer = match v & 3 {
-        0 => AlnLayer::Insert,
-        1 => AlnLayer::Delete,
-        _ => AlnLayer::Match,
-    };
-    (to_k + ((v >> 2) & 3) as i32 - 1, (v >> 8) as u32, layer)
-}
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub enum AlnLayer {
     Insert,
@@ -147,12 +167,9 @@ pub struct WaveFronts<'a> {
     pub open_penalty: i32,
     pub extension_penalty: i32,
     pub score: i32,
-    /// Sparse backtrace store, one map per layer (indexed by `LAYER_*`), keyed by the destination
-    /// anchor; the value is its predecessor. Only cells actually visited by the (possibly pruned)
-    /// wavefront are materialised, so memory scales with explored cells — not with
-    /// `t_len × q_len` as a dense store would. The first predecessor stored for an anchor is kept:
-    /// edges are added in non-decreasing score order, so it is also the lowest-score one.
-    bt: [BtMap; 3],
+    /// Match-layer anchors reached so far (see `MatchSeen`). There is no backtrace store: the
+    /// predecessor of an anchor is found from the wavefront rows (`bt_get`).
+    seen: MatchSeen,
     /// Reusable scratch buffer for `reduce()`; indexed by `k + k_offset`, with
     /// `SENTINEL` marking "no entry". Cleared in-place after each `reduce()`
     /// call so we don't allocate a fresh FxHashMap on every invocation.
@@ -346,17 +363,8 @@ impl Drop for WaveFronts<'_> {
         std::mem::replace(&mut self.insertion_layer, empty()).recycle();
         std::mem::replace(&mut self.deletion_layer, empty()).recycle();
         std::mem::replace(&mut self.match_layer, empty()).recycle();
-        let maps = std::mem::take(&mut self.bt);
-        SCRATCH.with(|sc| {
-            let mut sc = sc.borrow_mut();
-            for map in maps {
-                if map.capacity() <= SCRATCH_MAP_KEEP_MAX {
-                    sc.maps.push(map);
-                } else {
-                    sc.maps.push(BtMap::with_capacity_and_hasher(SCRATCH_MAP_FRESH, Default::default()));
-                }
-            }
-        });
+        let seen = MatchSeen { off: Vec::new(), bits: Vec::new(), words: 0, k_offset: 0, q_len: 0 };
+        std::mem::replace(&mut self.seen, seen).recycle();
     }
 }
 
@@ -389,6 +397,12 @@ impl<'a> WaveFronts<'a> {
         extension_penalty: i32,
         capacity: usize,
     ) -> Self {
+        // The backtrace reads the edges from rows that must be final when a cell is set: every
+        // edge has to come from a lower score (see `insert_edge`).
+        assert!(
+            mismatch_penalty > 0 && open_penalty >= 0 && extension_penalty > 0,
+            "wavefront-aln: mismatch and extension penalties must be positive, open non-negative"
+        );
         let t_len = t_str.len();
         let q_len = q_str.len();
         let insertion_layer = WaveFront::new_with_capacity(t_len, q_len, capacity);
@@ -407,36 +421,155 @@ impl<'a> WaveFronts<'a> {
             open_penalty,
             extension_penalty,
             score: 0,
-            bt: SCRATCH.with(|sc| {
-                let mut sc = sc.borrow_mut();
-                std::array::from_fn(|_| match sc.maps.pop() {
-                    Some(mut m) => {
-                        m.clear();
-                        m
-                    }
-                    None => BtMap::with_capacity_and_hasher(SCRATCH_MAP_FRESH, Default::default()),
-                })
-            }),
+            seen: MatchSeen::new(t_len + q_len + 3, t_len as i32 + 1, q_len),
             // Filled on first use by `reduce` (most alignments never need it).
             kdist: Vec::new(),
         }
     }
 
-    // --- Sparse backtrace accessors -------------------------------------------
+    // --- Edges of the wavefront -----------------------------------------------
+    //
+    // The edge into each cell, from the rows as they are when `next(score)` sets the cell. Rows of
+    // lower scores are final by then (the match extension of a score runs before the next score),
+    // and the insertion and deletion cells of `score` are set before its match cell and never
+    // change, so the same functions give the same edges when the backtrace calls them later.
 
-    #[inline]
+    /// Insert at `(score, k)`: extend the query from diagonal `k - 1` (open from the match layer,
+    /// or extend an insertion), the higher `y` winning, the match layer on a tie.
+    #[inline(always)]
+    fn insert_edge(&self, score: i32, k: i32) -> Option<Connection> {
+        let e1 = self
+            .match_layer
+            .get_y(score - self.open_penalty - self.extension_penalty, k - 1);
+        let e2 = self
+            .insertion_layer
+            .get_y(score - self.extension_penalty, k - 1);
+        match (e1, e2) {
+            (Some(y1), None) => Some(((k, y1 + 1, AlnLayer::Insert), (k - 1, y1, AlnLayer::Match))),
+            (None, Some(y2)) => Some(((k, y2 + 1, AlnLayer::Insert), (k - 1, y2, AlnLayer::Insert))),
+            (Some(y1), Some(y2)) => {
+                if y1 >= y2 {
+                    Some(((k, y1 + 1, AlnLayer::Insert), (k - 1, y1, AlnLayer::Match)))
+                } else {
+                    Some(((k, y2 + 1, AlnLayer::Insert), (k - 1, y2, AlnLayer::Insert)))
+                }
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Delete at `(score, k)`: extend the target from diagonal `k + 1`.
+    #[inline(always)]
+    fn delete_edge(&self, score: i32, k: i32) -> Option<Connection> {
+        let e1 = self
+            .match_layer
+            .get_y(score - self.open_penalty - self.extension_penalty, k + 1);
+        let e2 = self
+            .deletion_layer
+            .get_y(score - self.extension_penalty, k + 1);
+        match (e1, e2) {
+            (Some(y1), None) => Some(((k, y1, AlnLayer::Delete), (k + 1, y1, AlnLayer::Match))),
+            (None, Some(y2)) => Some(((k, y2, AlnLayer::Delete), (k + 1, y2, AlnLayer::Delete))),
+            (Some(y1), Some(y2)) => {
+                if y1 >= y2 {
+                    Some(((k, y1, AlnLayer::Delete), (k + 1, y1, AlnLayer::Match)))
+                } else {
+                    Some(((k, y2, AlnLayer::Delete), (k + 1, y2, AlnLayer::Delete)))
+                }
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Match at `(score, k)` before the extension: a mismatch on the diagonal, or a free close
+    /// from the insertion or deletion cell of the same score.
+    #[inline(always)]
+    fn match_edge(&self, score: i32, k: i32) -> Option<Connection> {
+        let e1 = self.match_layer.get_y(score - self.mismatch_penalty, k);
+        let e2 = self.insertion_layer.get_y(score, k);
+        let e3 = self.deletion_layer.get_y(score, k);
+        match (e1, e2, e3) {
+            (Some(y1), None, None) => Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match))),
+            (None, Some(y2), None) => Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert))),
+            (None, None, Some(y3)) => Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete))),
+            (Some(y1), Some(y2), None) => {
+                if y1 + 1 >= y2 {
+                    Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match)))
+                } else {
+                    Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert)))
+                }
+            }
+            (Some(y1), None, Some(y3)) => {
+                if y1 + 1 >= y3 {
+                    Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match)))
+                } else {
+                    Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete)))
+                }
+            }
+            (None, Some(y2), Some(y3)) => {
+                if y2 >= y3 {
+                    Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert)))
+                } else {
+                    Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete)))
+                }
+            }
+            (Some(y1), Some(y2), Some(y3)) => {
+                if y1 + 1 >= y2 && y1 + 1 >= y3 {
+                    Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match)))
+                } else if y2 >= y3 {
+                    Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert)))
+                } else {
+                    Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete)))
+                }
+            }
+            (None, None, None) => None,
+        }
+    }
+
+    /// The predecessor of anchor `(k, y, layer)`: the edge by which the anchor was first reached.
+    /// (Until 0.3.1 a hash map per layer stored it, keeping the first edge offered for each
+    /// anchor; the rows give the same edge.) An insertion or deletion anchor is first reached at
+    /// the lowest score whose cell on `k` holds `y`. A match anchor is reached when `next()` sets
+    /// the cell to the edge's `y` (only if the anchor was not reached before, so a set cell always
+    /// is a first reach; score 0 is the origin, set by `new`), or when the extension of a cell
+    /// moves it to `y` (from the cell's value before the extension, which is its edge's `y`).
     fn bt_get(&self, k: i32, y: u32, layer: AlnLayer) -> Option<Anchor> {
-        self.bt[layer_index(&layer)].get(&bt_key(k, y)).map(|&v| bt_unpack(k, v))
+        match layer {
+            AlnLayer::Insert => {
+                let n = self.insertion_layer.rows.len() as i32;
+                (1..n).find(|&s| self.insertion_layer.get_y(s, k) == Some(y)).and_then(|s| self.insert_edge(s, k)).map(|e| e.1)
+            }
+            AlnLayer::Delete => {
+                let n = self.deletion_layer.rows.len() as i32;
+                (1..n).find(|&s| self.deletion_layer.get_y(s, k) == Some(y)).and_then(|s| self.delete_edge(s, k)).map(|e| e.1)
+            }
+            AlnLayer::Match => {
+                let n = self.match_layer.rows.len() as i32;
+                for s in 0..n {
+                    let Some(post) = self.match_layer.get_y(s, k) else {
+                        continue;
+                    };
+                    let (pre, edge) = if s == 0 {
+                        (0, None)
+                    } else {
+                        match self.match_edge(s, k) {
+                            Some(e) => ((e.0).1, Some(e)),
+                            None => continue,
+                        }
+                    };
+                    if pre == y {
+                        if let Some(e) = edge {
+                            return Some(e.1);
+                        }
+                    }
+                    if post > pre && post == y {
+                        return Some((k, pre, AlnLayer::Match));
+                    }
+                }
+                None
+            }
+        }
     }
-
-    /// First-write-wins insert used by `next()`: if the destination anchor already has a
-    /// predecessor we keep the first one, preserving the optimal-score ordering the algorithm
-    /// relies on.
-    #[inline]
-    fn bt_insert_if_absent(&mut self, to: &Anchor, from: &Anchor) {
-        self.bt[layer_index(&to.2)].entry(bt_key(to.0, to.1)).or_insert_with(|| bt_pack(to.0, from));
-    }
-
 
     pub fn next(&mut self, score: i32) {
         let (match_k_min, match_k_max) = self
@@ -468,144 +601,30 @@ impl<'a> WaveFronts<'a> {
 
         let t_len = self.target_str.len();
         let q_len = self.query_str.len();
+        let in_bounds = |to: &Anchor| (to.1 as i32 - to.0) as usize <= t_len && to.1 as usize <= q_len;
 
-        (k_min..k_max).for_each(|k| {
-            debug!("k: {:?}", k);
-
+        for k in k_min..k_max {
             // Insert: extend query (y advances, x stays).
-            let e1 = self
-                .match_layer
-                .get_y(score - self.open_penalty - self.extension_penalty, k - 1);
-            let e2 = self
-                .insertion_layer
-                .get_y(score - self.extension_penalty, k - 1);
-
-            let connection = match (e1, e2) {
-                (Some(y1), None) => Some((
-                    (k, y1 + 1, AlnLayer::Insert),
-                    (k - 1, y1, AlnLayer::Match),
-                )),
-                (None, Some(y2)) => Some((
-                    (k, y2 + 1, AlnLayer::Insert),
-                    (k - 1, y2, AlnLayer::Insert),
-                )),
-                (Some(y1), Some(y2)) => {
-                    if y1 >= y2 {
-                        Some((
-                            (k, y1 + 1, AlnLayer::Insert),
-                            (k - 1, y1, AlnLayer::Match),
-                        ))
-                    } else {
-                        Some((
-                            (k, y2 + 1, AlnLayer::Insert),
-                            (k - 1, y2, AlnLayer::Insert),
-                        ))
-                    }
-                }
-                (None, None) => None,
-            };
-
-            if let Some((connection_to, connection_from)) = connection {
-                let x = (connection_to.1 as i32 - connection_to.0) as usize;
-                let y = connection_to.1 as usize;
-                if x <= t_len && y <= q_len {
-                    self.insertion_layer.set_y(score, k, connection_to.1);
-                    self.bt_insert_if_absent(&connection_to, &connection_from);
+            if let Some((to, _)) = self.insert_edge(score, k) {
+                if in_bounds(&to) {
+                    self.insertion_layer.set_y(score, k, to.1);
                 }
             }
-
             // Delete: extend target (x advances, y stays).
-            let e1 = self
-                .match_layer
-                .get_y(score - self.open_penalty - self.extension_penalty, k + 1);
-            let e2 = self
-                .deletion_layer
-                .get_y(score - self.extension_penalty, k + 1);
-            let connection = match (e1, e2) {
-                (Some(y1), None) => {
-                    Some(((k, y1, AlnLayer::Delete), (k + 1, y1, AlnLayer::Match)))
-                }
-                (None, Some(y2)) => {
-                    Some(((k, y2, AlnLayer::Delete), (k + 1, y2, AlnLayer::Delete)))
-                }
-                (Some(y1), Some(y2)) => {
-                    if y1 >= y2 {
-                        Some(((k, y1, AlnLayer::Delete), (k + 1, y1, AlnLayer::Match)))
-                    } else {
-                        Some(((k, y2, AlnLayer::Delete), (k + 1, y2, AlnLayer::Delete)))
-                    }
-                }
-                (None, None) => None,
-            };
-
-            if let Some((connection_to, connection_from)) = connection {
-                let x = (connection_to.1 as i32 - connection_to.0) as usize;
-                let y = connection_to.1 as usize;
-                if x <= t_len && y <= q_len {
-                    self.deletion_layer.set_y(score, k, connection_to.1);
-                    self.bt_insert_if_absent(&connection_to, &connection_from);
+            if let Some((to, _)) = self.delete_edge(score, k) {
+                if in_bounds(&to) {
+                    self.deletion_layer.set_y(score, k, to.1);
                 }
             }
-
-            // Match: mismatch on diagonal, or free close from Insert/Delete.
-            let e1 = self.match_layer.get_y(score - self.mismatch_penalty, k);
-            let e2 = self.insertion_layer.get_y(score, k);
-            let e3 = self.deletion_layer.get_y(score, k);
-            let connection = match (e1, e2, e3) {
-                (Some(y1), None, None) => {
-                    Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match)))
-                }
-                (None, Some(y2), None) => {
-                    Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert)))
-                }
-                (None, None, Some(y3)) => {
-                    Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete)))
-                }
-                (Some(y1), Some(y2), None) => {
-                    if y1 + 1 >= y2 {
-                        Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match)))
-                    } else {
-                        Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert)))
-                    }
-                }
-                (Some(y1), None, Some(y3)) => {
-                    if y1 + 1 >= y3 {
-                        Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match)))
-                    } else {
-                        Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete)))
-                    }
-                }
-                (None, Some(y2), Some(y3)) => {
-                    if y2 >= y3 {
-                        Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert)))
-                    } else {
-                        Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete)))
-                    }
-                }
-                (Some(y1), Some(y2), Some(y3)) => {
-                    if y1 + 1 >= y2 && y1 + 1 >= y3 {
-                        Some(((k, y1 + 1, AlnLayer::Match), (k, y1, AlnLayer::Match)))
-                    } else if y2 >= y3 {
-                        Some(((k, y2, AlnLayer::Match), (k, y2, AlnLayer::Insert)))
-                    } else {
-                        Some(((k, y3, AlnLayer::Match), (k, y3, AlnLayer::Delete)))
-                    }
-                }
-                (None, None, None) => None,
-            };
-
-            if let Some((connection_to, connection_from)) = connection {
-                // the anchor is set only if it has no predecessor yet (one lookup: the entry)
-                if let Entry::Vacant(slot) = self.bt[LAYER_MATCH].entry(bt_key(connection_to.0, connection_to.1)) {
-                    let x = (connection_to.1 as i32 - connection_to.0) as usize;
-                    let y = connection_to.1 as usize;
-                    if x <= t_len && y <= q_len {
-                        self.match_layer.set_y(score, k, connection_to.1);
-                        slot.insert(bt_pack(connection_to.0, &connection_from));
-                    }
+            // Match: mismatch on diagonal, or free close from Insert/Delete; set only if the
+            // anchor was not reached before.
+            if let Some((to, _)) = self.match_edge(score, k) {
+                if !self.seen.contains(to.0, to.1) && in_bounds(&to) {
+                    self.match_layer.set_y(score, k, to.1);
+                    self.seen.insert(to.0, to.1);
                 }
             }
-        })
+        }
     }
 
     fn reduce(&mut self) {
@@ -738,14 +757,12 @@ impl<'a> WaveFronts<'a> {
         let score = self.score;
 
         // Split-borrow: advance() needs &mut match_layer, the sink needs
-        // &mut bt (disjoint fields).
+        // &mut seen (disjoint fields).
         let match_layer = &mut self.match_layer;
-        let match_bt = &mut self.bt[LAYER_MATCH];
+        let seen = &mut self.seen;
 
-        match_layer.advance(t_bytes, q_bytes, score, |(to, from), _edge_score| {
-            // Keep the edge with the lowest score: the first one stored, since edges are added
-            // in non-decreasing score order (the former update-if-lower never fired).
-            match_bt.entry(bt_key(to.0, to.1)).or_insert_with(|| bt_pack(to.0, &from));
+        match_layer.advance(t_bytes, q_bytes, score, |(to, _from), _edge_score| {
+            seen.insert(to.0, to.1);
         });
 
         let k_end = self.query_str.len() as i32 - self.target_str.len() as i32;
