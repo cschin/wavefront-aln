@@ -189,3 +189,18 @@ The above tests are implemented in `src/lib.rs`. After running `cargo test`:
 - `single_char_mismatch`, `empty_target_single_char_query`, `empty_query_single_char_target` → Fail heuristic fires before the cheapest edit is reachable on tiny inputs
 
 Run ignored tests with: `cargo test --lib -- --ignored`. Each ignored test is a reproducer for the bug listed in its `#[ignore = "..."]` reason string. When Bug #2 is fixed, remove the corresponding `#[ignore]` attributes. When Bug #3 is fixed (by adopting recommendation 1 — rescore after backtrace), tighten `assert!(actual <= reported)` back to `assert_eq!(actual, reported)` in `test_step_2` and `asymmetric_length_with_clean_indel_tight_wf`.
+
+## Performance work in 0.3.1
+
+Profiled in PANGEA's read mapping (HiFi reads on their haplotig; the gaps between chained anchors
+and the flank windows go through `WaveFronts`), see `CHANGELOG.md`, 0.3.1:
+
+- memory management of full-width score rows (memset, madvise, large allocations): rows sized to
+  their band, scratch reused per thread;
+- the backtrace hash map: tuple keys, 28-byte entries, regrowth after every large alignment
+  (hashbrown `reserve_rehash` 3.9% of the mapping CPU on x86): per-layer `u64 -> u64` maps and a
+  pre-sized replacement;
+- `ensure_row` / `set_y` (8% together): one store when the row covers the diagonal.
+
+Left: a dense backtrace (by score row instead of a hash map) for the alignments with many
+differences, which hold most entries; it must reproduce the first-stored-predecessor tie-break.

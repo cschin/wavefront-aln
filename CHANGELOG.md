@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.1
+
+Faster, same alignments: `src/reference.rs` keeps the 0.3.0 implementation, test-only, and
+`src/differential_tests.rs` requires the same step result, score, backtrace and greedy extension on
+40,000 random pairs (4,000 in a debug build). No API change.
+
+### Performance
+
+- **Score rows sized to their band.** A score row of a layer covers only the diagonals of that
+  score's range (was `t_len + q_len + 3` u32 per score and layer, filled with SENTINEL). A row is
+  widened, keeping its values, if a later `set_y` or `set_range` reaches outside it; a diagonal
+  outside a row reads as `None`.
+- **Scratch reused per thread.** The row arena, the range list and the backtrace maps go back to a
+  thread-local scratch when `WaveFronts` drops. `kdist` is filled only when `reduce()` needs it.
+- **Backtrace: one map per layer, `u64 -> u64`.** The key is the anchor's `(k, y)` in one u64; the
+  value packs the predecessor as its `y`, its diagonal offset (-1, 0, +1) and its layer. Was one
+  `FxHashMap<(i32, u32, AlnLayer), ((i32, u32, AlnLayer), i32)>`: tuple hashing and 28-byte
+  entries, against one multiply and 16 bytes. The stored edge score is gone: it was read only by
+  the update-if-lower in `step_one`, which never fired (edges are added in non-decreasing score
+  order, so the first stored is the lowest).
+- **No regrowth from empty after a large alignment.** A map that grew past 2,048 buckets is replaced
+  in the scratch by one pre-sized to 1,024 entries; before, the next alignment grew one from empty,
+  rehashing up to nine times.
+- **`set_y` is one store when the row covers the diagonal**, which every call from `next` and
+  `advance` does (`set_range` makes the row first); only otherwise does it go through
+  `ensure_row`. The match-layer insert in `next` uses one map lookup (`entry`) instead of
+  `contains_key` then `entry`.
+
+Measured in PANGEA's `reads map-align` (HiFi reads on their haplotig, HG004): the first two items
+take the align loop from 19.3 to 17.0 s (5% of the reads, Apple M5 Pro, 18 threads); the last three
+take the mapping phase from 36.9-37.2 to 31.9-32.0 s (10% of the reads, Xeon 8375C, 32 threads).
+
 ## 0.3.0
 
 ### Features
