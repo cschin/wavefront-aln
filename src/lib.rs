@@ -1,6 +1,11 @@
 use log::debug;
 use rustc_hash::FxHashMap;
 
+#[cfg(test)]
+mod differential_tests;
+#[cfg(test)]
+mod reference;
+
 use std::cmp::{max, min};
 
 /// Sentinel value used in the flat `s_k_to_y` / `kdist` Vecs to mean "no
@@ -41,12 +46,35 @@ fn gap_affine_score(t_aln: &str, q_aln: &str, mismatch: i32, open: i32, ext: i32
 /// the `SENTINEL` value or `None`, avoiding the hash overhead of FxHashMap on
 /// the hot path.
 struct WaveFront {
-    // s_k_to_y[score as usize][(k + k_offset) as usize] = y or SENTINEL
-    s_k_to_y: Vec<Vec<u32>>,
+    // Row `score` covers diagonals `[rows[score].1, rows[score].1 + rows[score].2)` and lives in
+    // `arena[rows[score].0 ..]`; a diagonal outside its row reads as SENTINEL. Same values as
+    // the former full-width rows (`t_len + q_len + 3` per score, all SENTINEL but the band),
+    // which cost a fill and a large allocation per score and layer.
+    arena: Vec<u32>,
+    rows: Vec<(usize, i32, usize)>,
     score_to_k_range: Vec<Option<(i32, i32)>>,
     k_width: usize,
     k_offset: i32,
 }
+
+/// Scratch reused across alignments on a thread (allocations kept, contents cleared).
+#[derive(Default)]
+struct Scratch {
+    arenas: Vec<Vec<u32>>,
+    rows: Vec<Vec<(usize, i32, usize)>>,
+    ranges: Vec<Vec<Option<(i32, i32)>>>,
+    maps: Vec<FxHashMap<Anchor, (Anchor, i32)>>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+/// Do not keep scratch larger than this many elements per buffer (a pathological alignment).
+const SCRATCH_KEEP_MAX: usize = 1 << 22;
+/// A kept backtrace map is cleared on reuse, which costs its whole capacity (hashbrown clears
+/// every control byte): keep only small ones.
+const SCRATCH_MAP_KEEP_MAX: usize = 1 << 11;
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub enum AlnLayer {
     Insert,
@@ -88,27 +116,79 @@ type Anchor = (i32, u32, AlnLayer);
 type Connection = (Anchor, Anchor); // Connection.0 is the best score at the end point
 
 impl WaveFront {
-    fn new_with_capacity(t_len: usize, q_len: usize, capacity: usize) -> Self {
+    fn new_with_capacity(t_len: usize, q_len: usize, _capacity: usize) -> Self {
         // k = y - x with y ∈ [0, q_len] and x ∈ [0, t_len] gives
         // k ∈ [-t_len, q_len]. Add a 1-slot margin on each side so reads at
         // k-1 / k+1 from boundary diagonals stay in-bounds instead of needing
         // extra conditionals in the hot loop.
         let k_offset = t_len as i32 + 1;
         let k_width = t_len + q_len + 3;
-        // Reserve spine capacity only; rows are allocated lazily by
-        // `ensure_score` as scores are actually reached. Upfront row alloc
-        // would cost `capacity × k_width × 4 B` per layer × 3 layers, which
-        // is tens of MB per alignment even for modest N.
-        let s_k_to_y: Vec<Vec<u32>> = Vec::with_capacity(capacity);
-        let score_to_k_range: Vec<Option<(i32, i32)>> = Vec::with_capacity(capacity);
+        let (mut arena, mut rows, mut score_to_k_range) = SCRATCH.with(|sc| {
+            let mut sc = sc.borrow_mut();
+            (sc.arenas.pop().unwrap_or_default(), sc.rows.pop().unwrap_or_default(), sc.ranges.pop().unwrap_or_default())
+        });
+        arena.clear();
+        rows.clear();
+        score_to_k_range.clear();
         let mut wf = WaveFront {
-            s_k_to_y,
+            arena,
+            rows,
             score_to_k_range,
             k_width,
             k_offset,
         };
         wf.set_range(0, (0, 1));
         wf
+    }
+
+    /// Make row `score` exist and cover diagonals `[k_lo, k_hi)` (clipped to the valid width);
+    /// a new or widened row is SENTINEL outside what was set before.
+    fn ensure_row(&mut self, score: i32, k_lo: i32, k_hi: i32) {
+        if score < 0 {
+            return;
+        }
+        let s = score as usize;
+        while self.rows.len() <= s {
+            self.rows.push((0, 0, 0));
+        }
+        while self.score_to_k_range.len() <= s {
+            self.score_to_k_range.push(None);
+        }
+        let lo = k_lo.max(-self.k_offset);
+        let hi = k_hi.min(self.k_width as i32 - self.k_offset);
+        if hi <= lo {
+            return;
+        }
+        let (start, r_lo, len) = self.rows[s];
+        if len > 0 && lo >= r_lo && hi <= r_lo + len as i32 {
+            return;
+        }
+        let (n_lo, n_hi) = if len == 0 { (lo, hi) } else { (lo.min(r_lo), hi.max(r_lo + len as i32)) };
+        let n_len = (n_hi - n_lo) as usize;
+        let n_start = self.arena.len();
+        self.arena.resize(n_start + n_len, SENTINEL);
+        if len > 0 {
+            let off = (r_lo - n_lo) as usize;
+            self.arena.copy_within(start..start + len, n_start + off);
+        }
+        self.rows[s] = (n_start, n_lo, n_len);
+    }
+
+    /// Return the buffers to the thread's scratch.
+    fn recycle(self) {
+        let WaveFront { arena, rows, score_to_k_range, .. } = self;
+        SCRATCH.with(|sc| {
+            let mut sc = sc.borrow_mut();
+            if arena.capacity() <= SCRATCH_KEEP_MAX {
+                sc.arenas.push(arena);
+            }
+            if rows.capacity() <= SCRATCH_KEEP_MAX {
+                sc.rows.push(rows);
+            }
+            if score_to_k_range.capacity() <= SCRATCH_KEEP_MAX {
+                sc.ranges.push(score_to_k_range);
+            }
+        });
     }
 
     #[inline]
@@ -121,27 +201,17 @@ impl WaveFront {
         }
     }
 
-    fn ensure_score(&mut self, score: i32) {
-        if score < 0 {
-            return;
-        }
-        let s = score as usize;
-        while self.s_k_to_y.len() <= s {
-            self.s_k_to_y.push(vec![SENTINEL; self.k_width]);
-        }
-        while self.score_to_k_range.len() <= s {
-            self.score_to_k_range.push(None);
-        }
-    }
-
     #[inline]
     fn get_y(&self, score: i32, k: i32) -> Option<u32> {
         if score < 0 {
             return None;
         }
-        let row = self.s_k_to_y.get(score as usize)?;
-        let i = self.k_idx(k)?;
-        let y = row[i];
+        let &(start, lo, len) = self.rows.get(score as usize)?;
+        let d = k - lo;
+        if d < 0 || d as usize >= len {
+            return None;
+        }
+        let y = self.arena[start + d as usize];
         if y == SENTINEL {
             None
         } else {
@@ -150,10 +220,10 @@ impl WaveFront {
     }
 
     fn set_y(&mut self, score: i32, k: i32, y: u32) {
-        self.ensure_score(score);
-        let s = score as usize;
-        let i = self.k_idx(k).expect("k out of bounds in set_y");
-        self.s_k_to_y[s][i] = y;
+        self.k_idx(k).expect("k out of bounds in set_y");
+        self.ensure_row(score, k, k + 1);
+        let (start, lo, _) = self.rows[score as usize];
+        self.arena[start + (k - lo) as usize] = y;
     }
 
     #[inline]
@@ -168,7 +238,7 @@ impl WaveFront {
     }
 
     fn set_range(&mut self, score: i32, range: (i32, i32)) {
-        self.ensure_score(score);
+        self.ensure_row(score, range.0, range.1);
         self.score_to_k_range[score as usize] = Some(range);
     }
 
@@ -199,6 +269,21 @@ impl WaveFront {
                     );
                 }
             }
+        }
+    }
+}
+
+impl Drop for WaveFronts<'_> {
+    fn drop(&mut self) {
+        let k_offset = self.match_layer.k_offset;
+        let k_width = self.match_layer.k_width;
+        let empty = || WaveFront { arena: Vec::new(), rows: Vec::new(), score_to_k_range: Vec::new(), k_width, k_offset };
+        std::mem::replace(&mut self.insertion_layer, empty()).recycle();
+        std::mem::replace(&mut self.deletion_layer, empty()).recycle();
+        std::mem::replace(&mut self.match_layer, empty()).recycle();
+        let map = std::mem::take(&mut self.backtrace_map);
+        if map.capacity() <= SCRATCH_MAP_KEEP_MAX {
+            SCRATCH.with(|sc| sc.borrow_mut().maps.push(map));
         }
     }
 }
@@ -239,8 +324,6 @@ impl<'a> WaveFronts<'a> {
         let mut match_layer = WaveFront::new_with_capacity(t_len, q_len, capacity);
         match_layer.set_y(0, 0, 0);
 
-        let k_width = match_layer.k_width;
-
         WaveFronts {
             target_str: t_str,
             query_str: q_str,
@@ -252,8 +335,12 @@ impl<'a> WaveFronts<'a> {
             open_penalty,
             extension_penalty,
             score: 0,
-            backtrace_map: FxHashMap::default(),
-            kdist: vec![SENTINEL; k_width],
+            backtrace_map: SCRATCH.with(|sc| sc.borrow_mut().maps.pop()).map(|mut m| {
+                m.clear();
+                m
+            }).unwrap_or_default(),
+            // Filled on first use by `reduce` (most alignments never need it).
+            kdist: Vec::new(),
         }
     }
 
@@ -477,6 +564,9 @@ impl<'a> WaveFronts<'a> {
             }
         };
 
+        if self.kdist.len() < k_width {
+            self.kdist.resize(k_width, SENTINEL);
+        }
         let mut dmin = usize::MAX;
         let mut any_entry = false;
 
