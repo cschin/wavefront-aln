@@ -212,12 +212,13 @@ fn row_backtrace_matches_reference_hard_cases() {
         let wf = [4u32, 8, 16, 32, 64, 384][rng.below(6) as usize];
         let (x, o, e) = [(4, 5, 1), (4, 6, 2), (2, 3, 1), (3, 0, 1), (1, 1, 1)][rng.below(5) as usize];
         let max_score = [8, 16, 64, 256, 2048][rng.below(5) as usize];
-        if (ts.len() as i64 - qs.len() as i64).unsigned_abs() as u32 > wf {
-            pruned += 1;
-        }
         let mut a = WaveFronts::new_with_capacity(&ts, &qs, wf, x, o, e, 1024);
         let mut b = reference::WaveFronts::new_with_capacity(&ts, &qs, wf, x, o, e, 1024);
+        let narrowed_before = crate::REDUCE_NARROWED.with(|c| c.get());
         let ra = a.step_all(Some(max_score));
+        if crate::REDUCE_NARROWED.with(|c| c.get()) > narrowed_before {
+            pruned += 1;
+        }
         let rb = b.step_all(Some(max_score));
         assert!(same_result(&ra, &rb), "case {case}: step result {ra:?} vs {rb:?}");
         assert_eq!(a.score, b.score, "case {case}: score");
@@ -226,5 +227,7 @@ fn row_backtrace_matches_reference_hard_cases() {
         }
         assert_eq!(a.greedy_extend_align(), b.greedy_extend_align(), "case {case}: greedy");
     }
-    assert!(pruned > n_cases / 20, "too few pruned cases: {pruned}");
+    // pairs on which reduce() actually narrowed the wavefront at least once
+    eprintln!("row_backtrace_matches_reference_hard_cases: {pruned} of {n_cases} pairs pruned by reduce()");
+    assert!(pruned > n_cases / 10, "too few pruned cases: {pruned}");
 }

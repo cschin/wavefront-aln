@@ -70,6 +70,12 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many times `reduce()` pruned the wavefront on this thread.
+    pub(crate) static REDUCE_NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Do not keep scratch larger than this many elements per buffer (a pathological alignment).
 const SCRATCH_KEEP_MAX: usize = 1 << 22;
 /// `MatchSeen::off` entry of a diagonal with no bits yet.
@@ -736,6 +742,10 @@ impl<'a> WaveFronts<'a> {
             score, kmin, kmax, new_kmin, new_kmax
         );
 
+        #[cfg(test)]
+        if new_kmin > kmin || new_kmax < kmax {
+            REDUCE_NARROWED.with(|c| c.set(c.get() + 1));
+        }
         self.match_layer.set_range(score, (new_kmin, new_kmax));
 
         let (i_kmin, i_kmax) = self.insertion_layer.get_range(score).unwrap();
